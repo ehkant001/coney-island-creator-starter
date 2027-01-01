@@ -108,7 +108,10 @@ public static class AltspaceCreatorSdkBinder
         {
             if (t == null) continue;
             string goName = t.gameObject.name;
-            bool isDynamic = webReferencedIds.Contains(goName) || HasDynamicPrefix(goName);
+            bool referencedByWeb = webReferencedIds.Contains(goName);
+            if (!referencedByWeb && IsStructuralSubMesh(goName)) continue;
+
+            bool isDynamic = referencedByWeb || HasDynamicPrefix(goName);
             bool alreadyHasId = objectIdType != null && t.GetComponent(objectIdType) != null;
 
             if (isDynamic || alreadyHasId)
@@ -260,21 +263,88 @@ public static class AltspaceCreatorSdkBinder
         return ids;
     }
 
+    private static bool IsStructuralSubMesh(string name)
+    {
+        if (string.IsNullOrEmpty(name)) return false;
+        string[] prefixes =
+        {
+            "Dock_Clamp", "Dock_GuideStrut", "Dock_Bulkhead", "Dock_Collar",
+            "Dock_Seal", "DockGuideRing", "Col_"
+        };
+        for (int i = 0; i < prefixes.Length; i++)
+        {
+            if (name.StartsWith(prefixes[i], StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return name.EndsWith("_LOD1", StringComparison.OrdinalIgnoreCase) ||
+               name.EndsWith("_LOD2", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static Bounds ComputeLocalBounds(Transform root)
     {
+        bool initialized = false;
+        Bounds localBounds = new Bounds(Vector3.zero, Vector3.zero);
+        var meshFilters = root.GetComponentsInChildren<MeshFilter>(true);
+        for (int i = 0; i < meshFilters.Length; i++)
+        {
+            MeshFilter mf = meshFilters[i];
+            if (mf == null || mf.sharedMesh == null) continue;
+            Bounds mb = mf.sharedMesh.bounds;
+            Vector3 c = mb.center;
+            Vector3 e = mb.extents;
+            for (int sx = -1; sx <= 1; sx += 2)
+            {
+                for (int sy = -1; sy <= 1; sy += 2)
+                {
+                    for (int sz = -1; sz <= 1; sz += 2)
+                    {
+                        Vector3 meshCorner = new Vector3(c.x + sx * e.x, c.y + sy * e.y, c.z + sz * e.z);
+                        Vector3 localPt = root.InverseTransformPoint(mf.transform.TransformPoint(meshCorner));
+                        if (!initialized)
+                        {
+                            localBounds = new Bounds(localPt, Vector3.zero);
+                            initialized = true;
+                        }
+                        else
+                        {
+                            localBounds.Encapsulate(localPt);
+                        }
+                    }
+                }
+            }
+        }
+        if (initialized) return localBounds;
+
         var renderers = root.GetComponentsInChildren<Renderer>(true);
-        if (renderers.Length == 0)
+        for (int i = 0; i < renderers.Length; i++)
         {
-            return new Bounds(new Vector3(0f, 0.5f, 0f), new Vector3(1.0f, 1.0f, 1.0f));
+            Renderer r = renderers[i];
+            if (r == null) continue;
+            Bounds wb = r.bounds;
+            Vector3 c = wb.center;
+            Vector3 e = wb.extents;
+            for (int sx = -1; sx <= 1; sx += 2)
+            {
+                for (int sy = -1; sy <= 1; sy += 2)
+                {
+                    for (int sz = -1; sz <= 1; sz += 2)
+                    {
+                        Vector3 worldCorner = new Vector3(c.x + sx * e.x, c.y + sy * e.y, c.z + sz * e.z);
+                        Vector3 localPt = root.InverseTransformPoint(worldCorner);
+                        if (!initialized)
+                        {
+                            localBounds = new Bounds(localPt, Vector3.zero);
+                            initialized = true;
+                        }
+                        else
+                        {
+                            localBounds.Encapsulate(localPt);
+                        }
+                    }
+                }
+            }
         }
-        Bounds world = renderers[0].bounds;
-        for (int i = 1; i < renderers.Length; i++)
-        {
-            world.Encapsulate(renderers[i].bounds);
-        }
-        Vector3 center = root.InverseTransformPoint(world.center);
-        Vector3 size = world.size;
-        return new Bounds(center, size);
+        if (initialized) return localBounds;
+        return new Bounds(new Vector3(0f, 0.5f, 0f), new Vector3(1.0f, 1.0f, 1.0f));
     }
 
     private static Vector3 FindGroundedSpawnPosition()
