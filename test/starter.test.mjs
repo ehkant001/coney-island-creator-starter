@@ -12,6 +12,10 @@ const repoRoot = path.resolve(__dirname, "..");
 const {
   SKINS,
   createStarterApp,
+  createCircuitBreakerFetch,
+  createActionTacticalProfile,
+  createDistrictExplorerProfile,
+  createAmbientContemplativeProfile,
 } = require(path.join(repoRoot, "Assets", "WebRoot", "script.js"));
 
 test("Setup Sanctuary protects player during setup, 3s grace shield, and inside center medallion", () => {
@@ -60,7 +64,7 @@ test("Modular Skin Manager toggles Skin_* root objects cleanly", async () => {
   assert.equal((await app.skinManager.apply("missing", mockScene)).ok, false);
 });
 
-test("Blender manifest exports beveled public starter assets with zero proprietary references", () => {
+test("Blender manifest exports beveled public starter assets with LOD siblings and zero proprietary references", () => {
   const manifestPath = path.join(repoRoot, "blender", "exports", "manifest.json");
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   assert.equal(manifest.publicTemplate, true);
@@ -74,19 +78,72 @@ test("Blender manifest exports beveled public starter assets with zero proprieta
     assert.equal(entry.lowPolySmokeFree, true);
     assert.ok(entry.triangles > 500 && entry.triangles <= 12000);
     assert.ok(fs.existsSync(path.join(repoRoot, entry.fbx)));
+    assert.ok(fs.existsSync(path.join(repoRoot, entry.fbx.replace(/\.fbx$/i, "_LOD1.fbx"))));
+    assert.ok(fs.existsSync(path.join(repoRoot, entry.fbx.replace(/\.fbx$/i, "_LOD2.fbx"))));
     assert.ok(fs.existsSync(path.join(repoRoot, entry.glb)));
   }
 
-  // Ensure zero proprietary branding or assets leaked into the public template
-  const banned = /cyclone|wonder\s*wheel|coney4492|kantconsulting|4492/i;
+  for (const ed of [
+    "CreatorStarterSceneBuilder.cs",
+    "AltspaceCreatorSdkBinder.cs",
+    "AltspaceEyeLevelCapture.cs",
+    "AltspaceQuestOptimizer.cs",
+    "AltspaceWorldDoctor.cs",
+  ]) {
+    assert.ok(fs.existsSync(path.join(repoRoot, "Assets", "Editor", ed)), `missing Editor script: ${ed}`);
+  }
+  const builderSrc = fs.readFileSync(path.join(repoRoot, "Assets", "Editor", "CreatorStarterSceneBuilder.cs"), "utf8");
+  assert.match(builderSrc, /AltspaceCreatorSdkBinder\.BindActiveScene\(false,\s*false\)/);
+  assert.match(builderSrc, /AltspaceQuestOptimizer\.Run\(false\)/);
+
+  const target = JSON.parse(fs.readFileSync(path.join(repoRoot, "Assets", "WebRoot", "world-target.json"), "utf8"));
+  assert.equal(target.expectedStatus, 100);
+  assert.equal(target.scenePath, "Assets/Scenes/CreatorStarter.unity");
+
+  // Ensure zero proprietary branding or private-world references leaked into the public template
+  const banned = /cyclone|wonder\s*wheel|coney\s*4427|coney4492|kantconsulting|4492|4427|times\s*square|dc\s*mall|lower\s*manhattan|rockefeller|ironfall|aegis-9|skydive|9\/11\s*memorial|vibe\s*forge|gravity\s*hearth/i;
   for (const rel of [
     "Assets/WebRoot/index.html",
     "Assets/WebRoot/script.js",
+    "Assets/WebRoot/world-target.json",
     "Assets/Editor/CreatorStarterSceneBuilder.cs",
+    "Assets/Editor/AltspaceCreatorSdkBinder.cs",
+    "Assets/Editor/AltspaceEyeLevelCapture.cs",
+    "Assets/Editor/AltspaceQuestOptimizer.cs",
+    "Assets/Editor/AltspaceWorldDoctor.cs",
     "blender/scripts/build_starter_assets.py",
     "blender/exports/manifest.json",
   ]) {
     const text = fs.readFileSync(path.join(repoRoot, rel), "utf8");
     assert.equal(banned.test(text), false, `proprietary reference leaked in ${rel}`);
   }
+});
+
+test("Sanitized shared-kit UX profiles and circuit breaker fetch work cleanly", async () => {
+  const action = createActionTacticalProfile({ loadouts: ["standard", "heavy"] });
+  assert.equal(action.getHudState(0).profile, "action-tactical");
+  assert.equal(action.selectLoadout("heavy").ok, true);
+  assert.equal(action.beginWave(2, 1000).phase, "grace");
+
+  const explorer = createDistrictExplorerProfile({
+    mapStops: [
+      { id: "plinth", category: "Landmarks", x: 0, y: 0, z: 0 },
+      { id: "sign", category: "Activities", x: 3, y: 0, z: 4 },
+    ],
+    scooters: ["scooter-1"],
+    docks: ["dock-1"],
+  });
+  assert.equal(explorer.setCategory("Landmarks").stops.length, 1);
+  assert.equal(explorer.selectStop("sign", { x: 0, y: 0, z: 0 }).distanceM, 5);
+  assert.equal(explorer.mountScooter("scooter-1").ok, true);
+  assert.equal(explorer.dockScooter("dock-1").returnedScooterId, "scooter-1");
+
+  const ambient = createAmbientContemplativeProfile({ dignityMode: true, plaques: [{ id: "p1" }, { id: "p2" }] });
+  assert.equal(ambient.nextPlaque().id, "p2");
+  assert.throws(() => createAmbientContemplativeProfile({ dignityMode: true, combat: true }), /dignityMode/);
+
+  const cb = createCircuitBreakerFetch({ maxFailures: 1, cooldownMs: 5000, fetchImpl: async () => ({ ok: false, status: 503 }) });
+  await cb.guardedFetch("https://example.invalid/ping");
+  assert.equal((await cb.guardedFetch("https://example.invalid/ping")).reason, "circuit-open");
+  cb.dispose();
 });
