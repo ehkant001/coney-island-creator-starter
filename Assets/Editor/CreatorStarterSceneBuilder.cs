@@ -77,10 +77,13 @@ public static class CreatorStarterSceneBuilder
         TryAddComponent(spawn, "BS.BSSpawn", "BSSpawn");
 
         AltspaceLowPolyPurge.PurgeActiveScene(out _);
-        AltspaceQuestOptimizer.Run(saveAndExit: false);
-
         EditorSceneManager.SaveScene(scene, ScenePath);
-        Debug.Log($"[CreatorStarterSceneBuilder] Saved '{ScenePath}'.");
+        AltspaceCreatorSdkBinder.BindActiveScene(false, false);
+        AltspaceQuestOptimizer.Run(false);
+        EditorSceneManager.MarkSceneDirty(scene);
+        EditorSceneManager.SaveScene(scene, ScenePath);
+        AssetDatabase.SaveAssets();
+        Debug.Log($"[CreatorStarterSceneBuilder] Built, bound, optimized, and saved '{ScenePath}'.");
 
         if (exitOnBatchMode && Application.isBatchMode)
         {
