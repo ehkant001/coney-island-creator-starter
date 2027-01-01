@@ -1,0 +1,65 @@
+{
+  "schemaVersion": "1.0.0",
+  "blenderVersion": "4.0.2",
+  "world": "creator-starter",
+  "publicTemplate": true,
+  "assets": [
+    {
+      "name": "arch_creator_plot_plinth",
+      "fbx": "Assets/Starter/Models/arch_creator_plot_plinth.fbx",
+      "glb": "blender/exports/glb/arch_creator_plot_plinth.glb",
+      "objectCount": 20,
+      "vertices": 2448,
+      "triangles": 4816,
+      "smoothNormals": true,
+      "materials": [
+        "Mat_StarterBeacon",
+        "Mat_StarterBrass",
+        "Mat_StarterConcrete",
+        "Mat_StarterDeckSlate",
+        "Mat_StarterTealTrim"
+      ],
+      "boundsBlenderZUp": {
+        "min": [
+          -12.0,
+          -12.0,
+          0.0
+        ],
+        "max": [
+          12.0,
+          12.0,
+          1.45
+        ]
+      },
+      "lowPolySmokeFree": true
+    },
+    {
+      "name": "prop_welcome_signpost",
+      "fbx": "Assets/Starter/Models/prop_welcome_signpost.fbx",
+      "glb": "blender/exports/glb/prop_welcome_signpost.glb",
+      "objectCount": 9,
+      "vertices": 1048,
+      "triangles": 2060,
+      "smoothNormals": true,
+      "materials": [
+        "Mat_SignBrass",
+        "Mat_SignPanel",
+        "Mat_SignSteel",
+        "Mat_SignTeal"
+      ],
+      "boundsBlenderZUp": {
+        "min": [
+          -0.91,
+          -0.42,
+          0.0
+        ],
+        "max": [
+          1.17,
+          0.42,
+          3.16
+        ]
+      },
+      "lowPolySmokeFree": true
+    }
+  ]
+}
