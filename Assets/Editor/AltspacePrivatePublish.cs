@@ -107,6 +107,154 @@ public static class AltspacePrivatePublish
         }
     }
 
+    [Serializable]
+    private class AuthCheckReport
+    {
+        public bool sessionFound;
+        public bool authenticated;
+        public int authorizedWorldCount;
+        public string reason;
+        public string checkedUtc;
+    }
+
+    public static async void VerifyAuthReadOnly()
+    {
+        string outPath = Environment.GetEnvironmentVariable("ALTSPACE_AUTH_REPORT_OUT");
+        if (string.IsNullOrEmpty(outPath))
+        {
+            string projRoot = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
+            outPath = Path.Combine(projRoot, "sidequest_auth_check.json");
+        }
+        var report = new AuthCheckReport
+        {
+            checkedUtc = DateTime.UtcNow.ToString("o")
+        };
+
+        try
+        {
+            string sessionDir = ResolveSideQuestSessionDir();
+            if (string.IsNullOrEmpty(sessionDir))
+            {
+                report.sessionFound = false;
+                report.authenticated = false;
+                report.authorizedWorldCount = 0;
+                report.reason = "no-current-user-session";
+                WriteAuthReport(outPath, report);
+                Debug.Log("[AltspacePrivatePublish] AuthCheck: no-current-user-session (zero tokens read).");
+                ExitBatch(0);
+                return;
+            }
+
+            report.sessionFound = true;
+            Type configType = FindType("SqEditorAppApiConfig", "BS.SDKEditor");
+            Type apiType = FindType("SqEditorAppApi", "BS.SDKEditor");
+            if (configType == null || apiType == null)
+            {
+                report.authenticated = false;
+                report.reason = "sdk-types-missing";
+                WriteAuthReport(outPath, report);
+                ExitBatch(0);
+                return;
+            }
+
+            object config = Activator.CreateInstance(configType, new object[] { "sidequest", sessionDir, false });
+            object api = Activator.CreateInstance(apiType, new[] { config });
+            MethodInfo listMethod = FindMethod(apiType, "ListWorlds", 2);
+            if (listMethod == null)
+            {
+                report.authenticated = false;
+                report.reason = "list-worlds-missing";
+                WriteAuthReport(outPath, report);
+                ExitBatch(0);
+                return;
+            }
+
+            List<object> worlds = new List<object>();
+            bool listDone = false;
+            Exception failure = null;
+            Action<Exception> onError = err =>
+            {
+                failure = err;
+                listDone = true;
+            };
+
+            _fallbackOnError = onError;
+            try
+            {
+                IEnumerator ProbeRoutine()
+                {
+                    Delegate listCb = CreateTypedCallback(listMethod.GetParameters()[0].ParameterType, val =>
+                    {
+                        if (val is IEnumerable items)
+                        {
+                            foreach (object item in items)
+                            {
+                                if (item != null) worlds.Add(item);
+                            }
+                        }
+                        listDone = true;
+                    });
+                    object listEnum = listMethod.Invoke(api, new object[] { listCb, onError });
+                    if (listEnum is IEnumerator le) yield return le;
+                }
+
+                StartCoroutine(ProbeRoutine());
+                DateTime deadline = DateTime.UtcNow.AddSeconds(60);
+                while (!listDone && DateTime.UtcNow < deadline)
+                {
+                    await Task.Delay(250);
+                }
+            }
+            finally
+            {
+                _fallbackOnError = null;
+            }
+
+            if (failure != null)
+            {
+                report.authenticated = false;
+                report.authorizedWorldCount = 0;
+                report.reason = failure.GetType().Name;
+            }
+            else if (!listDone)
+            {
+                report.authenticated = false;
+                report.authorizedWorldCount = 0;
+                report.reason = "TimeoutException";
+            }
+            else
+            {
+                report.authenticated = true;
+                report.authorizedWorldCount = worlds.Count;
+                report.reason = "list-worlds-ok";
+            }
+
+            WriteAuthReport(outPath, report);
+            Debug.Log("[AltspacePrivatePublish] AuthCheck: sessionFound=" + report.sessionFound + " authenticated=" + report.authenticated + " worldCount=" + report.authorizedWorldCount + " reason=" + report.reason);
+            ExitBatch(0);
+        }
+        catch (Exception ex)
+        {
+            report.authenticated = false;
+            report.authorizedWorldCount = 0;
+            report.reason = ex.GetType().Name;
+            WriteAuthReport(outPath, report);
+            Debug.LogError("[AltspacePrivatePublish] AuthCheck error type: " + report.reason);
+            ExitBatch(0);
+        }
+    }
+
+    private static void WriteAuthReport(string outPath, AuthCheckReport report)
+    {
+        try
+        {
+            string dir = Path.GetDirectoryName(outPath);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            File.WriteAllText(outPath, JsonUtility.ToJson(report, true) + "\n");
+        }
+        catch { }
+    }
+
     private static WorldTargetConfig LoadTarget()
     {
         var cfg = new WorldTargetConfig();
@@ -180,7 +328,7 @@ public static class AltspacePrivatePublish
                 (!string.IsNullOrEmpty(target.slug) && protectedPrivateIds.Contains(target.slug)))
             {
                 throw new InvalidOperationException(
-                    "HARD SAFETY ABORT: Target world is protected by ALTSPACE_PROTECTED_PRIVATE_IDS and cannot be overwritten as Public.");
+                    "HARD SAFETY ABORT: Protected private reserve ID is blocked from Public overwrite.");
             }
         }
     }
@@ -223,27 +371,25 @@ public static class AltspacePrivatePublish
             return Application.persistentDataPath;
         }
 
+        string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
         string bestDir = null;
         long bestTicks = 0;
         var localLowRoots = new List<string>();
+        try
+        {
+            if (!string.IsNullOrEmpty(userProfile))
+            {
+                localLowRoots.Add(Path.Combine(userProfile, "AppData", "LocalLow"));
+            }
+        }
+        catch { }
         try
         {
             string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             if (!string.IsNullOrEmpty(localApp))
             {
                 localLowRoots.Add(Path.GetFullPath(Path.Combine(localApp, "..", "LocalLow")));
-            }
-        }
-        catch { }
-
-        try
-        {
-            if (Directory.Exists(@"C:\Users"))
-            {
-                foreach (string userDir in Directory.GetDirectories(@"C:\Users"))
-                {
-                    localLowRoots.Add(Path.Combine(userDir, "AppData", "LocalLow"));
-                }
             }
         }
         catch { }
@@ -274,7 +420,7 @@ public static class AltspacePrivatePublish
             }
             catch
             {
-                // Ignore ACL-restricted user profiles silently.
+                // Ignore ACL-restricted directories silently.
             }
         }
 
