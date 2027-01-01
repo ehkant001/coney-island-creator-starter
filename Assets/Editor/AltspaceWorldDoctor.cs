@@ -88,9 +88,15 @@ public static class AltspaceWorldDoctor
         else
         {
             string[] subDirs = Directory.GetDirectories(webRoot);
-            if (subDirs.Length > 0)
+            foreach (string sd in subDirs)
             {
-                LogIssue(sb, json, ref errors, $"ERROR: Assets/WebRoot must be flat; found {subDirs.Length} subfolder(s).");
+                string sdName = Path.GetFileName(sd);
+                bool allowedAcademy = string.Equals(sdName, "academy", StringComparison.OrdinalIgnoreCase)
+                    && File.Exists(Path.Combine(sd, "curriculum.json"));
+                if (!allowedAcademy)
+                {
+                    LogIssue(sb, json, ref errors, $"ERROR: Assets/WebRoot must be flat; disallowed subfolder '{sdName}'.");
+                }
             }
 
             string indexPath = Path.Combine(webRoot, "index.html");
