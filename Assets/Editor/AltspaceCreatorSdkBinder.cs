@@ -66,7 +66,7 @@ public static class AltspaceCreatorSdkBinder
     public static void BindActiveScene(bool exitOnBatchMode = false, bool saveScene = true)
     {
         string sceneEnv = Environment.GetEnvironmentVariable("ALTSPACE_SCENE_PATH");
-        if (!string.IsNullOrEmpty(sceneEnv) && File.Exists(sceneEnv))
+        if (exitOnBatchMode && !string.IsNullOrEmpty(sceneEnv) && File.Exists(sceneEnv))
         {
             EditorSceneManager.OpenScene(sceneEnv, OpenSceneMode.Single);
         }
