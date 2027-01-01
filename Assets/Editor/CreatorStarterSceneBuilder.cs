@@ -102,7 +102,8 @@ public static class CreatorStarterSceneBuilder
             anchor.transform.position = worldPos;
             return anchor;
         }
-        GameObject inst = PrefabUtility.InstantiatePrefab(prefab) as GameObject ?? UnityEngine.Object.Instantiate(prefab);
+        GameObject inst = PrefabUtility.InstantiatePrefab(prefab) as GameObject;
+        if (inst == null) inst = UnityEngine.Object.Instantiate(prefab);
         inst.name = name;
         inst.transform.SetParent(parent, false);
         inst.transform.position = worldPos;
@@ -136,7 +137,9 @@ public static class CreatorStarterSceneBuilder
                 Type t = asm.GetType(n, false);
                 if (t != null && typeof(Component).IsAssignableFrom(t))
                 {
-                    return go.GetComponent(t) ?? go.AddComponent(t);
+                    Component existing = go.GetComponent(t);
+                    if (existing == null) existing = go.AddComponent(t);
+                    return existing;
                 }
             }
         }
