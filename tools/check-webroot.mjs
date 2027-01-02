@@ -58,6 +58,29 @@ for (const entry of entries) {
     if (SECRET_RE.test(html)) {
       errors.push("Possible hardcoded secret detected in index.html.");
     }
+    const localRefs = [];
+    for (const m of html.matchAll(/<script\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/gi)) {
+      localRefs.push({ kind: "script", raw: (m[1] || m[2] || "").trim() });
+    }
+    for (const m of html.matchAll(/<link\b[^>]*\brel\s*=\s*(?:"[^"]*stylesheet[^"]*"|'[^']*stylesheet[^']*')[^>]*\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')/gi)) {
+      localRefs.push({ kind: "stylesheet", raw: (m[1] || m[2] || "").trim() });
+    }
+    for (const m of html.matchAll(/<link\b[^>]*\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')[^>]*\brel\s*=\s*(?:"[^"]*stylesheet[^"]*"|'[^']*stylesheet[^']*')/gi)) {
+      localRefs.push({ kind: "stylesheet", raw: (m[1] || m[2] || "").trim() });
+    }
+    const checkedRefs = new Set();
+    for (const ref of localRefs) {
+      const raw = ref.raw;
+      if (!raw || /^(?:https?:|\/\/|data:|blob:|#)/i.test(raw) || raw.includes("${") || raw.includes("<")) continue;
+      const clean = raw.replace(/^\.\//, "").split(/[?#]/)[0];
+      if (!clean || checkedRefs.has(clean)) continue;
+      checkedRefs.add(clean);
+      if (clean.includes("/")) {
+        errors.push(`index.html ${ref.kind} ref '${raw}' uses a nested path; flat uploads require top-level WebRoot filenames.`);
+      } else if (!fs.existsSync(path.join(targetDir, clean))) {
+        errors.push(`index.html ${ref.kind} ref '${raw}' targets missing file '${clean}' in WebRoot.`);
+      }
+    }
   }
 
   if (entry.name === "script.js") hasScript = true;
