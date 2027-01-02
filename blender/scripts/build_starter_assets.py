@@ -1,7 +1,7 @@
 """
-Headless Blender 4.0.2 generator for Coney Island Creator Starter (PUBLIC, generic template).
+Headless Blender 4.0.2 generator for Creator Starter Plot (PUBLIC, generic template).
 
-ZERO proprietary Coney assets, branding, or textures. Builds clean reusable starter plot props:
+ZERO proprietary assets, branding, or textures. Builds clean reusable starter plot props:
 - arch_creator_plot_plinth.fbx
 - prop_welcome_signpost.fbx
 

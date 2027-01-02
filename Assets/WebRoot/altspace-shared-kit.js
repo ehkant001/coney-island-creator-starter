@@ -888,6 +888,517 @@
     };
   }
 
+  function _readSpaceStateKey(spaceState, key) {
+    if (!spaceState || !key) return null;
+    try {
+      let raw = null;
+      if (typeof spaceState.get === "function") raw = spaceState.get(key);
+      else if (typeof spaceState.Get === "function") raw = spaceState.Get(key);
+      if (raw === null || raw === undefined || raw === "") return null;
+      if (typeof raw === "string") return JSON.parse(raw);
+      if (typeof raw === "object") return raw;
+    } catch {
+      // Safe fallback to in-memory state when SpaceState is unavailable or malformed
+    }
+    return null;
+  }
+
+  function _writeSpaceStateKey(spaceState, key, obj) {
+    if (!spaceState || !key) return false;
+    try {
+      const payload = JSON.stringify(obj);
+      if (typeof spaceState.set === "function") {
+        spaceState.set(key, payload);
+        return true;
+      }
+      if (typeof spaceState.Set === "function") {
+        spaceState.Set(key, payload);
+        return true;
+      }
+    } catch {
+      // Ignore write failures; in-memory state remains authoritative locally
+    }
+    return false;
+  }
+
+  /**
+   * Deterministic multi-user round state machine with SpaceState synchronization (and in-memory
+   * fallback), stale-owner lease expiry, late-join hydration, and reconnect-safe reward dedup.
+   */
+  function createDeterministicRoundMachine(options) {
+    const opts = options || {};
+    const roundId = String(opts.roundId || "round-1");
+    const phases = Array.isArray(opts.phases) && opts.phases.length >= 2
+      ? opts.phases.map((p) => String(p))
+      : ["Idle", "Setup", "Active", "Complete", "Reset"];
+    const lockTimeoutMs = Math.max(1000, Number.isFinite(opts.lockTimeoutMs) ? opts.lockTimeoutMs : 45000);
+    const maxClaimedRuns = Math.max(16, Number.isFinite(opts.maxClaimedRuns) ? Math.floor(opts.maxClaimedRuns) : 256);
+    const spaceState = opts.spaceState || null;
+    const stateKey = String(opts.stateKey || ("round_state_" + roundId));
+    const getLocalUserId = typeof opts.getLocalUserId === "function" ? opts.getLocalUserId : (() => "local");
+    const nowFn = typeof opts.nowMs === "function" ? opts.nowMs : (() => Date.now());
+    const onPhase = typeof opts.onPhase === "function" ? opts.onPhase : null;
+    const onReset = typeof opts.onReset === "function" ? opts.onReset : null;
+
+    let state = {
+      roundId,
+      phase: phases[0],
+      runId: null,
+      ownerId: null,
+      ownerHeartbeatMs: 0,
+      updatedAtMs: 0,
+      seq: 0,
+      claimedRewards: {},
+      payload: null,
+    };
+
+    function _now(overrideMs) {
+      return Number.isFinite(overrideMs) ? overrideMs : nowFn();
+    }
+
+    function _userId(overrideId) {
+      const uid = overrideId !== undefined && overrideId !== null ? String(overrideId) : String(getLocalUserId() || "local");
+      return uid.trim() || "local";
+    }
+
+    function _trimClaimedRewards() {
+      const entries = Object.entries(state.claimedRewards);
+      if (entries.length <= maxClaimedRuns) return;
+      entries.sort((a, b) => Number(a[1] || 0) - Number(b[1] || 0));
+      const drop = entries.length - maxClaimedRuns;
+      for (let i = 0; i < drop; i += 1) {
+        delete state.claimedRewards[entries[i][0]];
+      }
+    }
+
+    function _mergeClaimed(remoteClaimed) {
+      if (!remoteClaimed || typeof remoteClaimed !== "object") return false;
+      let added = false;
+      for (const [k, v] of Object.entries(remoteClaimed)) {
+        if (!Object.prototype.hasOwnProperty.call(state.claimedRewards, k)) {
+          state.claimedRewards[k] = Number.isFinite(Number(v)) ? Number(v) : _now();
+          added = true;
+        }
+      }
+      _trimClaimedRewards();
+      return added;
+    }
+
+    function _snapshot(atMs) {
+      const t = _now(atMs);
+      const expired = Boolean(state.ownerId) && (t - state.ownerHeartbeatMs) > lockTimeoutMs;
+      return {
+        roundId: state.roundId,
+        phase: state.phase,
+        runId: state.runId,
+        ownerId: state.ownerId,
+        ownerHeartbeatMs: state.ownerHeartbeatMs,
+        updatedAtMs: state.updatedAtMs,
+        seq: state.seq,
+        isLeaseExpired: expired,
+        claimedRewards: Object.assign({}, state.claimedRewards),
+        payload: state.payload && typeof state.payload === "object" ? Object.assign({}, state.payload) : state.payload,
+      };
+    }
+
+    function _persist() {
+      _writeSpaceStateKey(spaceState, stateKey, {
+        roundId: state.roundId,
+        phase: state.phase,
+        runId: state.runId,
+        ownerId: state.ownerId,
+        ownerHeartbeatMs: state.ownerHeartbeatMs,
+        updatedAtMs: state.updatedAtMs,
+        seq: state.seq,
+        claimedRewards: state.claimedRewards,
+        payload: state.payload,
+      });
+    }
+
+    function isLeaseExpired(atMs) {
+      const t = _now(atMs);
+      return Boolean(state.ownerId) && (t - state.ownerHeartbeatMs) > lockTimeoutMs;
+    }
+
+    function hydrate(remoteRaw) {
+      let remote = remoteRaw;
+      if (remote === undefined) {
+        remote = _readSpaceStateKey(spaceState, stateKey);
+      } else if (typeof remote === "string") {
+        try { remote = JSON.parse(remote); } catch { remote = null; }
+      }
+      if (!remote || typeof remote !== "object") {
+        return { hydrated: false, state: _snapshot() };
+      }
+
+      const claimsAdded = _mergeClaimed(remote.claimedRewards);
+      const remoteSeq = Number.isFinite(Number(remote.seq)) ? Number(remote.seq) : 0;
+      const remoteUpdated = Number.isFinite(Number(remote.updatedAtMs)) ? Number(remote.updatedAtMs) : 0;
+      const shouldAdopt = (remoteSeq > state.seq) ||
+        (remoteSeq === state.seq && remoteUpdated > state.updatedAtMs);
+
+      if (!shouldAdopt) {
+        return { hydrated: claimsAdded, state: _snapshot() };
+      }
+
+      const prevPhase = state.phase;
+      if (typeof remote.phase === "string" && phases.includes(remote.phase)) {
+        state.phase = remote.phase;
+      }
+      state.runId = typeof remote.runId === "string" && remote.runId ? remote.runId : null;
+      state.ownerId = typeof remote.ownerId === "string" && remote.ownerId ? remote.ownerId : null;
+      state.ownerHeartbeatMs = Number.isFinite(Number(remote.ownerHeartbeatMs)) ? Number(remote.ownerHeartbeatMs) : 0;
+      state.updatedAtMs = remoteUpdated;
+      state.seq = remoteSeq;
+      state.payload = remote.payload !== undefined ? remote.payload : null;
+
+      if (state.phase !== prevPhase && onPhase) {
+        onPhase({ phase: state.phase, prevPhase, state: _snapshot(), hydrated: true });
+      }
+      return { hydrated: true, phaseChanged: state.phase !== prevPhase, state: _snapshot() };
+    }
+
+    function checkLease(atMs) {
+      const t = _now(atMs);
+      if (state.ownerId && (t - state.ownerHeartbeatMs) > lockTimeoutMs) {
+        const clearedOwnerId = state.ownerId;
+        state.ownerId = null;
+        state.ownerHeartbeatMs = 0;
+        state.updatedAtMs = t;
+        state.seq += 1;
+        _persist();
+        return { expired: true, clearedOwnerId, state: _snapshot(t) };
+      }
+      return { expired: false, clearedOwnerId: null, state: _snapshot(t) };
+    }
+
+    function acquireLease(userId, atMs) {
+      hydrate();
+      const t = _now(atMs);
+      const uid = _userId(userId);
+      const expiredPrev = isLeaseExpired(t);
+      if (state.ownerId && state.ownerId !== uid && !expiredPrev) {
+        return {
+          ok: false,
+          reason: "lease-held",
+          ownerId: state.ownerId,
+          expiresInMs: Math.max(0, lockTimeoutMs - (t - state.ownerHeartbeatMs)),
+          state: _snapshot(t),
+        };
+      }
+      state.ownerId = uid;
+      state.ownerHeartbeatMs = t;
+      state.updatedAtMs = t;
+      state.seq += 1;
+      _persist();
+      return { ok: true, ownerId: uid, leaseExpiredPrev: expiredPrev, state: _snapshot(t) };
+    }
+
+    function heartbeat(userId, atMs) {
+      hydrate();
+      const t = _now(atMs);
+      const uid = _userId(userId);
+      if (state.ownerId && state.ownerId !== uid && !isLeaseExpired(t)) {
+        return { ok: false, reason: "not-owner", ownerId: state.ownerId, state: _snapshot(t) };
+      }
+      state.ownerId = uid;
+      state.ownerHeartbeatMs = t;
+      state.updatedAtMs = t;
+      state.seq += 1;
+      _persist();
+      return { ok: true, ownerId: uid, state: _snapshot(t) };
+    }
+
+    function transition(nextPhase, transitionOpts) {
+      hydrate();
+      const tOpts = transitionOpts || {};
+      const targetPhase = String(nextPhase || "");
+      if (!phases.includes(targetPhase)) {
+        return { ok: false, reason: "unknown-phase", phase: state.phase };
+      }
+      const t = _now(tOpts.nowMs);
+      const uid = _userId(tOpts.userId);
+      const expiredPrev = isLeaseExpired(t);
+      if (!tOpts.force && state.ownerId && state.ownerId !== uid && !expiredPrev) {
+        return { ok: false, reason: "lease-held", ownerId: state.ownerId, phase: state.phase, state: _snapshot(t) };
+      }
+
+      const prevPhase = state.phase;
+      const isResetTarget = targetPhase === phases[0] || targetPhase === "Reset";
+      state.seq += 1;
+      state.phase = targetPhase;
+      state.updatedAtMs = t;
+
+      if (isResetTarget) {
+        state.ownerId = null;
+        state.ownerHeartbeatMs = 0;
+        state.runId = null;
+        state.payload = null;
+      } else {
+        state.ownerId = uid;
+        state.ownerHeartbeatMs = t;
+        if (typeof tOpts.runId === "string" && tOpts.runId) {
+          state.runId = tOpts.runId;
+        } else if (!state.runId || prevPhase === phases[0] || prevPhase === "Reset") {
+          state.runId = roundId + "-r" + state.seq + "-" + Math.floor(t);
+        }
+        if (tOpts.payload !== undefined) state.payload = tOpts.payload;
+      }
+
+      _persist();
+      const snap = _snapshot(t);
+      if (isResetTarget && prevPhase !== targetPhase && onReset) {
+        onReset({ state: snap, prevPhase });
+      }
+      if (onPhase) {
+        onPhase({ phase: targetPhase, prevPhase, state: snap, hydrated: false });
+      }
+      return { ok: true, phase: targetPhase, prevPhase, runId: state.runId, leaseExpiredPrev: expiredPrev, state: snap };
+    }
+
+    function advance(advanceOpts) {
+      const idx = phases.indexOf(state.phase);
+      const nextIdx = (idx < 0 || idx === phases.length - 1) ? 0 : idx + 1;
+      return transition(phases[nextIdx], advanceOpts);
+    }
+
+    function reset(resetOpts) {
+      const rOpts = Object.assign({}, resetOpts || {}, { force: Boolean(resetOpts && resetOpts.force) });
+      return transition(phases[0], rOpts);
+    }
+
+    function claimRewardOnce(runId, userId, atMs) {
+      hydrate();
+      const rid = String(runId || state.runId || "").trim();
+      const uid = _userId(userId);
+      if (!rid) {
+        return { ok: false, duplicate: false, reason: "missing-run-id" };
+      }
+      const key = rid + "::" + uid;
+      if (Object.prototype.hasOwnProperty.call(state.claimedRewards, key)) {
+        return { ok: false, duplicate: true, reason: "already-claimed", key, runId: rid, userId: uid };
+      }
+      const t = _now(atMs);
+      state.claimedRewards[key] = t;
+      _trimClaimedRewards();
+      state.updatedAtMs = t;
+      state.seq += 1;
+      _persist();
+      return { ok: true, duplicate: false, key, runId: rid, userId: uid, claimedAtMs: t };
+    }
+
+    // Hydrate once on construction for seamless late-join recovery
+    hydrate();
+
+    return {
+      roundId,
+      stateKey,
+      phases: phases.slice(),
+      lockTimeoutMs,
+      getState: _snapshot,
+      hydrate,
+      isLeaseExpired,
+      checkLease,
+      acquireLease,
+      heartbeat,
+      transition,
+      advance,
+      reset,
+      claimRewardOnce,
+    };
+  }
+
+  /**
+   * Seat or interactive station lease manager preventing 2-player deadlocks.
+   * Auto-releases abandoned leases when an occupant disconnects (> lockTimeoutMs)
+   * or walks away beyond releaseDistanceM.
+   */
+  function createSeatOrStationLease(options) {
+    const opts = options || {};
+    const stationId = String(opts.stationId || "station-1");
+    const maxOccupants = Math.max(1, Number.isFinite(opts.maxOccupants) ? Math.floor(opts.maxOccupants) : 1);
+    const releaseDistanceM = Math.max(0.5, Number.isFinite(opts.releaseDistanceM) ? opts.releaseDistanceM : 4.0);
+    const lockTimeoutMs = Math.max(1000, Number.isFinite(opts.lockTimeoutMs) ? opts.lockTimeoutMs : 60000);
+    const spaceState = opts.spaceState || null;
+    const stateKey = String(opts.stateKey || ("station_lease_" + stationId));
+    const getLocalUserId = typeof opts.getLocalUserId === "function" ? opts.getLocalUserId : (() => "local");
+    const getUserDistanceM = typeof opts.getUserDistanceM === "function" ? opts.getUserDistanceM : null;
+    const nowFn = typeof opts.nowMs === "function" ? opts.nowMs : (() => Date.now());
+    const onChange = typeof opts.onChange === "function" ? opts.onChange : null;
+
+    let state = {
+      stationId,
+      seq: 0,
+      occupants: {},
+    };
+
+    function _now(overrideMs) {
+      return Number.isFinite(overrideMs) ? overrideMs : nowFn();
+    }
+
+    function _userId(overrideId) {
+      const uid = overrideId !== undefined && overrideId !== null ? String(overrideId) : String(getLocalUserId() || "local");
+      return uid.trim() || "local";
+    }
+
+    function _listOccupants() {
+      return Object.values(state.occupants).map((o) => Object.assign({}, o));
+    }
+
+    function _persist() {
+      _writeSpaceStateKey(spaceState, stateKey, {
+        stationId: state.stationId,
+        seq: state.seq,
+        occupants: state.occupants,
+      });
+    }
+
+    function hydrate(remoteRaw) {
+      let remote = remoteRaw;
+      if (remote === undefined) {
+        remote = _readSpaceStateKey(spaceState, stateKey);
+      } else if (typeof remote === "string") {
+        try { remote = JSON.parse(remote); } catch { remote = null; }
+      }
+      if (!remote || typeof remote !== "object") return false;
+      const remoteSeq = Number.isFinite(Number(remote.seq)) ? Number(remote.seq) : 0;
+      if (remoteSeq <= state.seq) return false;
+      state.seq = remoteSeq;
+      state.occupants = {};
+      if (remote.occupants && typeof remote.occupants === "object") {
+        for (const [k, v] of Object.entries(remote.occupants)) {
+          if (v && typeof v === "object") {
+            state.occupants[k] = {
+              userId: String(v.userId || k),
+              joinedAtMs: Number.isFinite(Number(v.joinedAtMs)) ? Number(v.joinedAtMs) : 0,
+              lastSeenMs: Number.isFinite(Number(v.lastSeenMs)) ? Number(v.lastSeenMs) : 0,
+            };
+          }
+        }
+      }
+      return true;
+    }
+
+    function prune(atMs) {
+      const t = _now(atMs);
+      const released = [];
+      for (const [uid, occ] of Object.entries(state.occupants)) {
+        let reason = null;
+        if ((t - occ.lastSeenMs) > lockTimeoutMs) {
+          reason = "timeout";
+        } else if (getUserDistanceM) {
+          try {
+            const dist = Number(getUserDistanceM(uid));
+            if (Number.isFinite(dist) && dist > releaseDistanceM) {
+              reason = "walk-away";
+            }
+          } catch {
+            // Distance probe unavailable; fall back to timeout expiry only
+          }
+        }
+        if (reason) {
+          delete state.occupants[uid];
+          released.push({ userId: uid, reason });
+        }
+      }
+      if (released.length > 0) {
+        state.seq += 1;
+        _persist();
+        if (onChange) {
+          onChange({ action: "auto-release", stationId, released, occupants: _listOccupants() });
+        }
+      }
+      return released;
+    }
+
+    function acquire(userId, atMs) {
+      hydrate();
+      const t = _now(atMs);
+      const uid = _userId(userId);
+      const released = prune(t);
+      if (Object.prototype.hasOwnProperty.call(state.occupants, uid)) {
+        state.occupants[uid].lastSeenMs = t;
+        state.seq += 1;
+        _persist();
+        const occList = _listOccupants();
+        return { ok: true, refreshed: true, occupantCount: occList.length, maxOccupants, occupants: occList, released };
+      }
+      const curCount = Object.keys(state.occupants).length;
+      if (curCount >= maxOccupants) {
+        return { ok: false, reason: "station-full", occupantCount: curCount, maxOccupants, occupants: _listOccupants(), released };
+      }
+      state.occupants[uid] = { userId: uid, joinedAtMs: t, lastSeenMs: t };
+      state.seq += 1;
+      _persist();
+      const occList = _listOccupants();
+      if (onChange) {
+        onChange({ action: "acquire", stationId, userId: uid, occupants: occList, released });
+      }
+      return { ok: true, refreshed: false, occupantCount: occList.length, maxOccupants, occupants: occList, released };
+    }
+
+    function heartbeat(userId, atMs) {
+      hydrate();
+      const t = _now(atMs);
+      const uid = _userId(userId);
+      const released = prune(t);
+      if (!Object.prototype.hasOwnProperty.call(state.occupants, uid)) {
+        return { ok: false, reason: "not-occupant", occupants: _listOccupants(), released };
+      }
+      state.occupants[uid].lastSeenMs = t;
+      state.seq += 1;
+      _persist();
+      return { ok: true, occupants: _listOccupants(), released };
+    }
+
+    function release(userId, reason, atMs) {
+      hydrate();
+      const t = _now(atMs);
+      const uid = _userId(userId);
+      if (!Object.prototype.hasOwnProperty.call(state.occupants, uid)) {
+        return { ok: true, released: false, reason: reason || "manual", occupants: _listOccupants() };
+      }
+      delete state.occupants[uid];
+      state.seq += 1;
+      _persist();
+      const occList = _listOccupants();
+      if (onChange) {
+        onChange({ action: "release", stationId, userId: uid, reason: reason || "manual", occupants: occList });
+      }
+      return { ok: true, released: true, reason: reason || "manual", occupants: occList, releasedAtMs: t };
+    }
+
+    function getState(atMs) {
+      hydrate();
+      prune(atMs);
+      const occList = _listOccupants();
+      return {
+        stationId,
+        maxOccupants,
+        occupantCount: occList.length,
+        isFull: occList.length >= maxOccupants,
+        occupants: occList,
+        seq: state.seq,
+      };
+    }
+
+    hydrate();
+
+    return {
+      stationId,
+      stateKey,
+      maxOccupants,
+      releaseDistanceM,
+      lockTimeoutMs,
+      hydrate,
+      prune,
+      acquire,
+      heartbeat,
+      release,
+      getState,
+    };
+  }
+
   const api = {
     createSetupSanctuary,
     createEnemyRigAnimator,
@@ -899,6 +1410,8 @@
     createNaturalSkyCloudRig,
     createSharedFireworksShow,
     createWipArrivalPlaque,
+    createDeterministicRoundMachine,
+    createSeatOrStationLease,
   };
 
   if (typeof module !== "undefined" && module.exports) {

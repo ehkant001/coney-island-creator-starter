@@ -1,10 +1,10 @@
 {
   "name": "coney-island-creator-starter",
-  "version": "1.0.0",
-  "description": "Public Unity 6000.3.21f1 URP + SideQuest Creator SDK 4.0.50 starter plot template (zero proprietary assets)",
+  "version": "2.0.0",
+  "description": "Public Unity 6000.3.21f1 URP + SideQuest Creator SDK 4.0.50 + Blender 4.0.2 baked-PBR starter plot template (zero proprietary assets)",
   "license": "MIT",
   "scripts": {
-    "test": "node --test test/starter.test.mjs",
+    "test": "node --test test/*.test.mjs",
     "check:webroot": "node tools/check-webroot.mjs Assets/WebRoot",
     "check:blender": "python3 -m py_compile blender/scripts/*.py",
     "check": "npm run check:blender && npm run check:webroot && npm test"
